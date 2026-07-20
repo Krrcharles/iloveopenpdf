@@ -3,6 +3,7 @@ from streamlit_extras.badges import badge
 from streamlit_extras.app_logo import add_logo
 from views.merge import show_merge_page
 from views.extract import show_extract_page
+from views.text_extract import show_text_extract_page
 
 # Configuration de la page (doit être la première commande Streamlit)
 st.set_page_config(
@@ -21,7 +22,7 @@ def main():
         # Menu de navigation
         choice = st.radio(
             "Outils disponibles :",
-            ["Fusionner PDF", "Extraire Pages"]
+            ["Fusionner PDF", "Extraire Pages", "Extraire Texte"]
         )
         
         st.markdown("---")
@@ -34,6 +35,8 @@ def main():
         show_merge_page()
     elif choice == "Extraire Pages":
         show_extract_page()
+    elif choice == "Extraire Texte":
+        show_text_extract_page()
 
     # Footer discret
     st.markdown("---")
