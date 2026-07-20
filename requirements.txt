@@ -1,3 +1,4 @@
 streamlit
 pypdf
 streamlit-extras
+pymupdf
