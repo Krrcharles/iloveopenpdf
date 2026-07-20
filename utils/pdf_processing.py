@@ -1,6 +1,6 @@
 import io
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Sequence
 
 from pypdf import PdfReader, PdfWriter
 
@@ -428,3 +428,165 @@ def _build_block(lines: List[Dict[str, Any]]) -> Dict[str, Any]:
         },
         "lines": lines,
     }
+
+
+def detect_text_zones(file: io.BytesIO) -> Dict[str, Any]:
+    """
+    Détecte les blocs de texte natifs d'un PDF avec leurs coordonnées.
+
+    Cette fonction ne fait pas d'OCR : elle liste uniquement les zones de texte déjà présentes
+    dans la couche texte du PDF, afin de pouvoir les sélectionner visuellement avant suppression.
+    """
+    fitz = _load_pymupdf()
+    document = fitz.open(stream=file.getvalue(), filetype="pdf")
+    pages = []
+
+    for page_index, page in enumerate(document, start=1):
+        page_zones = []
+        text_page = page.get_text("dict")
+
+        for block in text_page.get("blocks", []):
+            if block.get("type") != 0:
+                continue
+
+            lines = []
+            snippets = []
+            for line_index, line in enumerate(block.get("lines", []), start=1):
+                line_text = "".join(span.get("text", "") for span in line.get("spans", []))
+                line_text = " ".join(line_text.split())
+                if not line_text:
+                    continue
+
+                lines.append(
+                    {
+                        "line_number": line_index,
+                        "text": line_text,
+                        "bbox": _round_bbox(line.get("bbox", block["bbox"])),
+                    }
+                )
+                snippets.append(line_text)
+
+            text = "\n".join(snippets).strip()
+            if not text:
+                continue
+
+            page_zones.append(
+                {
+                    "id": _zone_id(page_index, len(page_zones) + 1),
+                    "page_number": page_index,
+                    "zone_number": len(page_zones) + 1,
+                    "text": text,
+                    "preview": _truncate_text(text),
+                    "bbox": _round_bbox(block["bbox"]),
+                    "lines": lines,
+                }
+            )
+
+        pages.append(
+            {
+                "page_number": page_index,
+                "width": round(page.rect.width, 2),
+                "height": round(page.rect.height, 2),
+                "zones": page_zones,
+            }
+        )
+
+    document.close()
+    return {
+        "metadata": {"pages": len(pages), "ocr": False, "source": "text-layer"},
+        "pages": pages,
+        "zones": [zone for page in pages for zone in page["zones"]],
+    }
+
+
+def render_page_with_text_zones(
+    file: io.BytesIO,
+    page_number: int,
+    zones: Sequence[Dict[str, Any]],
+    selected_zone_ids: Sequence[str] | None = None,
+    zoom: float = 1.35,
+) -> bytes:
+    """Retourne une image PNG d'une page avec les zones de texte encadrées."""
+    fitz = _load_pymupdf()
+    selected_zone_ids = set(selected_zone_ids or [])
+    document = fitz.open(stream=file.getvalue(), filetype="pdf")
+    page = document[page_number - 1]
+
+    for zone in zones:
+        rect = fitz.Rect(zone["bbox"])
+        is_selected = zone["id"] in selected_zone_ids
+        color = (0.95, 0.1, 0.1) if is_selected else (0.1, 0.45, 0.95)
+        fill = (1, 0.8, 0.8) if is_selected else None
+        page.draw_rect(rect, color=color, fill=fill, fill_opacity=0.22 if is_selected else 0, width=1.4)
+        page.insert_text(
+            fitz.Point(rect.x0 + 2, max(rect.y0 - 3, 8)),
+            str(zone["zone_number"]),
+            fontsize=8,
+            color=color,
+        )
+
+    pixmap = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+    image = pixmap.tobytes("png")
+    document.close()
+    return image
+
+
+def redact_text_zones(
+    file: io.BytesIO,
+    zones: Sequence[Dict[str, Any]],
+    selected_zone_ids: Sequence[str],
+    replacement_color: tuple[float, float, float] = (1, 1, 1),
+) -> io.BytesIO:
+    """
+    Supprime réellement les zones de texte sélectionnées en appliquant des annotations de rédaction.
+
+    Les zones sélectionnées sont effacées du contenu PDF et remplacées par un rectangle blanc.
+    """
+    fitz = _load_pymupdf()
+    selected_zone_ids = set(selected_zone_ids)
+    if not selected_zone_ids:
+        raise ValueError("Aucune zone sélectionnée.")
+
+    document = fitz.open(stream=file.getvalue(), filetype="pdf")
+    zones_by_page: Dict[int, List[Dict[str, Any]]] = {}
+    for zone in zones:
+        if zone["id"] in selected_zone_ids:
+            zones_by_page.setdefault(zone["page_number"], []).append(zone)
+
+    for page_number, page_zones in zones_by_page.items():
+        page = document[page_number - 1]
+        for zone in page_zones:
+            page.add_redact_annot(fitz.Rect(zone["bbox"]), fill=replacement_color)
+        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+
+    output = io.BytesIO(document.tobytes(garbage=4, deflate=True))
+    document.close()
+    output.seek(0)
+    return output
+
+
+def _zone_id(page_number: int, zone_number: int) -> str:
+    return f"p{page_number}-z{zone_number}"
+
+
+def _round_bbox(bbox: Sequence[float]) -> List[float]:
+    return [round(float(value), 2) for value in bbox]
+
+
+def _truncate_text(text: str, limit: int = 120) -> str:
+    compact_text = " ".join(text.split())
+    if len(compact_text) <= limit:
+        return compact_text
+    return f"{compact_text[: limit - 1]}…"
+
+
+def _load_pymupdf():
+    try:
+        import fitz
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "La dépendance PyMuPDF est requise pour supprimer visuellement des zones de texte. "
+            "Installez les dépendances avec `pip install -r requirements.txt`."
+        ) from exc
+
+    return fitz
